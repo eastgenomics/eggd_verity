@@ -133,10 +133,18 @@ dx upload verity_db.tar.gz             # whenever the data changed
 Two scripts automate the frequent steps when Verity runs as the `eggd_verity`
 HTTP applet on DNAnexus:
 
-- `scripts/update_verity_db.sh` runs the ETL pipeline (`--created_after=-2w` by
-  default), archives the database and uploads the archive.
-- `scripts/run_verity.sh` finds the newest image and database archive in the
-  project and launches the applet with them.
+- `scripts/update_verity_db.sh` downloads and validates the newest project
+  database archive, applies migrations, runs ETL (`--created_after=-2w` by
+  default), then uploads the updated archive. Existing local databases are
+  backed up before replacement; suspicious size or timestamp changes stop by
+  default and can be overridden with `--force`.
+- `scripts/run_verity.sh` finds the newest image in the project root and the
+  newest database archive in the selected folder (`--path`), then launches the applet.
+
+Size and timestamp comparisons cannot establish that an archive contains the
+complete pipeline history, so verify the chosen baseline and periodically
+remove obsolete or known-invalid project archives. Keep at least one verified
+archive available.
 
 They assume the applet is in the project and takes `image` and `data` inputs.
 Set `DEV_PROJECT` in each script, or pass `-p`. See

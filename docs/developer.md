@@ -140,6 +140,3 @@ pytest
 2.  [ ] Did you generate an Alembic migration?
 3.  [ ] Did you add unit tests for new queries or plots?
 4.  [ ] Did you verify the ETL pipeline runs against the new schema?
-```
-
-```diff

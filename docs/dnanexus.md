@@ -1,97 +1,172 @@
 # Running Verity on DNAnexus
 
-Two scripts in `scripts/` automate the routine DNAnexus steps: refreshing the
-database and launching the app.
+This guide covers a first-time checkout and the recurring workflow for running
+Verity as the `eggd_verity` DNAnexus HTTP app. The scripts expect the applet to
+take `image` and `data` archive inputs.
 
-These scripts are only for running Verity as a DNAnexus HTTP app. They assume:
+## First-Time Setup
 
-- The `eggd_verity` applet is in the root of the dev project. It takes two file
-  inputs: `image` (the Docker image archive) and `data` (the database archive).
-- The Docker image archive (`verity_docker_image*.tar.gz`) has already been
-  uploaded to the project. The image changes rarely, so this stays a manual step
-  (see *Updating the image* below).
-- The dx CLI is installed and logged in (`dx login`), and `jq` is installed.
-- For the database script: the verity virtualenv is active and `.env` has a valid
-  `DX_TOKEN` for the pipeline.
+### Requirements
 
-## Project
+- Python 3.12 and Git.
+- DNAnexus `dx` CLI, installed and authenticated with access to the dev project.
+- `jq` and the standard `tar`, `stat`, and `bash` commands.
+- Access to the `eggd_verity` applet and a verified `verity_db*.tar.gz` archive
+  in the project. The Docker image archive is also required to launch the app.
 
-Both scripts default to the verity dev project set in `DEV_PROJECT` near the top of
-each script. If the project changes, update it there:
+Install the DNAnexus CLI using the [DNAnexus Toolkit installation
+instructions](https://documentation.dnanexus.com/downloads). On Ubuntu or
+Debian, install `jq` with:
 
 ```bash
-DEV_PROJECT="project-GjQJ6gQ4JKFyzkYgvFj7kvj6"
+sudo apt-get update
+sudo apt-get install jq
 ```
 
-You can also pass `-p project-xxx` on each run instead. The scripts call
-`dx select` on the project themselves.
+### Clone and install Verity
+
+Clone the `dev` branch and create the project virtual environment:
+
+```bash
+git clone --branch dev https://github.com/eastgenomics/eggd_verity.git
+cd eggd_verity
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+```
+
+The repository includes `dxpy` for Python ETL access; the `dx` command-line
+client is installed separately using the Toolkit instructions above.
+
+### Authenticate
+
+Log the CLI in, then create a local, ignored `.env` file in the repository root
+with an API token for the pipeline:
+
+```text
+DX_TOKEN=<DNAnexus API token>
+```
+
+The CLI login and `DX_TOKEN` serve separate clients: the shell scripts use the
+CLI login, while the ETL pipeline uses `DX_TOKEN`. Keep the token private and do
+not commit `.env`.
+
+```bash
+dx login
+```
+
+Both scripts default to the dev project below. You can pass `-p project-...`
+when using a different project; each script selects the chosen project itself.
+
+```text
+project-GjQJ6gQ4JKFyzkYgvFj7kvj6
+```
+
+The applet and image archive are expected in the project root. Database
+archives may be kept in the root or a subfolder. If the project changes, update
+`DEV_PROJECT` near the top of each script or pass `-p`.
 
 ## Updating the database: `scripts/update_verity_db.sh`
 
+Run the updater from the repository root with the virtual environment active:
+
 ```bash
-scripts/update_verity_db.sh      # defaults: dev project, last 2 weeks
-scripts/update_verity_db.sh -a "-30d"   # look further back
-scripts/update_verity_db.sh -f /verity_db    # upload into a folder
+scripts/update_verity_db.sh
+scripts/update_verity_db.sh -a "-30d"
+scripts/update_verity_db.sh --path /verity_db
+scripts/update_verity_db.sh --path /verity_db --force
 ```
 
-This does the following:
+Each run starts from the newest closed `verity_db*.tar.gz` archive in the
+selected project folder. This is important for first-time clones: the updater
+downloads the shared database before ETL, rather than silently starting with a
+new local database. It validates that the archive contains a non-empty,
+top-level `verity_db.sqlite3`, checks SQLite integrity, applies Alembic
+migrations, runs the pipeline, and uploads a new archive to the same folder.
 
-1. Runs the ETL pipeline: `python -m data.pipeline --created_after=-2w`. The
-   2-week default overlaps the usual 2-day schedule (but can be run as often as you want), so a missed run is caught up.
-   Reports already in the database are skipped.
-2. Archives the database as `verity_db_YYYYMMDD_HHMM.tar.gz`, with
-   `verity_db.sqlite3` at the top level, as the applet expects.
-3. Uploads the archive to the project and prints its file ID.
+Before replacing an existing local database, the updater compares file sizes
+and timestamps. It stops if the downloaded database is smaller than the local
+one or the local database timestamp is newer than the selected DNAnexus
+archive. Review the project archives before overriding that warning. Use
+`--force` only when you have confirmed the chosen archive is the intended
+baseline; it does not bypass archive or SQLite integrity checks. An existing
+local database is copied to a timestamped `*.backup.YYYYMMDD_HHMMSS` file before
+replacement.
+
+These checks do **not** prove that the database contains the full pipeline
+history. A valid archive can still contain only partial or recent data, and a
+larger file is not necessarily more complete. This is especially important on
+a first clone, where there is no local database for comparison. Confirm that
+the selected archive is the intended complete baseline. Periodically remove
+obsolete or known-invalid database archives from the project, while retaining
+at least one verified archive; the updater selects by archive creation time and
+will not automatically fall back if the newest archive is invalid.
+
+If the pipeline finds archived MultiQC files, it requests unarchival and exits
+without loading those files. The updater may still upload the resulting
+database, so rerun it after the files are live and verify the resulting
+baseline.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `-p PROJECT` | `DEV_PROJECT` | Project to upload to |
+| `-p PROJECT` | dev project | Project containing the applet and database archives |
 | `-a CREATED_AFTER` | `-2w` | Passed to the pipeline as `--created_after` |
-| `-f FOLDER` | `/` | Folder in the project to upload to |
+| `--path FOLDER` | `/` | Folder searched for the source archive and used for upload |
+| `--force` | off | Override smaller/newer-local regression warnings |
 
-The database is read from `VERITY_DB_PATH` if that is set, otherwise from
-`data/verity_db.sqlite3`. Set `PYTHON=/path/to/python` to use a different
-interpreter.
+The SQLite file defaults to `data/verity_db.sqlite3`. Set `VERITY_DB_PATH` in
+the shell environment to use another file. Set `PYTHON=/path/to/python` to use
+a different interpreter. This updater is for SQLite; it does not support a
+`VERITY_DATABASE_URL` PostgreSQL database.
 
-If the pipeline finds archived MultiQC files on DNAnexus, it sends an
-unarchival request and exits without loading them. The script still uploads the
-database, so rerun it once the files are live.
+Stop any local Verity app or other process using this SQLite file before
+refreshing it. Do not run multiple updater or ETL processes against the same
+database at once.
+
+If a replacement or migration needs to be rolled back, restore the backup made
+by the updater (substitute its actual timestamped filename):
+
+```bash
+cp -p data/verity_db.sqlite3.backup.YYYYMMDD_HHMMSS data/verity_db.sqlite3
+```
 
 ## Launching the app: `scripts/run_verity.sh`
 
 ```bash
-scripts/run_verity.sh   # newest image and database
-scripts/run_verity.sh -d file-xxx   # a specific database archive
-scripts/run_verity.sh -- --instance-type mem1_ssd1_v2_x4 # extra dx run arguments
+scripts/run_verity.sh
+scripts/run_verity.sh -d file-xxx
+scripts/run_verity.sh --path /verity_db
+scripts/run_verity.sh -- --instance-type mem1_ssd1_v2_x4
 ```
 
-The script finds the most recent `verity_docker_image*.tar.gz` and
-`verity_db*.tar.gz` in the project, by creation time. It prints what it picked,
-then runs:
-
-```bash
-dx run eggd_verity -iimage=<image file-id> -idata=<database file-id> --project project-xxx -y
-```
-
-It prints the job ID. Follow the job with `dx watch <job-id>`. <br>
-Open the app under the Worker URL tab from the DNAnexus job monitor page once it is running.
+The launcher selects the newest image archive in the project root and the
+newest database archive in the selected database folder, by DNAnexus creation
+time. It prints the selected file IDs, starts the applet, and prints its job
+ID. Watch startup with `dx watch <job-id>`, then open the Worker URL from the
+DNAnexus job monitor page.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `-p PROJECT` | `DEV_PROJECT` | Project with the applet and archives |
-| `-i IMAGE_FILE_ID` | newest image | Use a specific image |
+| `-p PROJECT` | dev project | Project containing the applet and archives |
+| `-i IMAGE_FILE_ID` | newest image in project root | Use a specific image archive |
 | `-d DATA_FILE_ID` | newest database archive | Use a specific database archive |
-| `-- ARGS` | | Passed on to `dx run` |
+| `--path DATA_FOLDER` | `/` | Folder searched for database archives; images remain in the root |
+| `-- ARGS` | none | Extra arguments passed to `dx run` |
 
-## A typical cycle
+Terminate the previous app job if it is still running (`dx terminate <job-id>`)
+before launching a replacement.
+
+## Typical Cycle
 
 ```bash
-scripts/update_verity_db.sh   # every 2 days
+scripts/update_verity_db.sh   # typically every 2 days
 scripts/run_verity.sh
 ```
 
-Terminate the previous app job if it is still running (`dx terminate <job-id>`).
-Old database archives stay in the project, so remove them now and then.
+Remove obsolete or known-invalid archives from the project periodically so
+they cannot be selected as the newest database. Keep a verified archive
+available as the starting point for the next update.
 
 ## Updating the image
 
@@ -104,4 +179,5 @@ podman save --format docker-archive docker.io/library/eggd_verity:latest | gzip 
 dx upload verity_docker_image.tar.gz --path project-xxx:/
 ```
 
-`run_verity.sh` automatically picks it up on its next run, because it is the newest image.
+The launcher picks the newest image archive in the project root on its next
+run.

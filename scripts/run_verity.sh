@@ -8,33 +8,56 @@ DEV_PROJECT="project-GjQJ6gQ4JKFyzkYgvFj7kvj6"
 APPLET="/eggd_verity"
 IMAGE_PATTERN="verity_docker_image*.tar.gz"
 DATA_PATTERN="verity_db*.tar.gz"
+DATA_FOLDER="/"
 IMAGE_ID=""
 DATA_ID=""
 
 usage() {
     cat <<USAGE
-Usage: $(basename "$0") [-p PROJECT] [-i IMAGE_FILE_ID] [-d DATA_FILE_ID] [-- DX_RUN_ARGS...]
+Usage: $(basename "$0") [-p PROJECT] [-i IMAGE_FILE_ID] [-d DATA_FILE_ID] [--path DATA_FOLDER] [-- DX_RUN_ARGS...]
 
 Runs the ${APPLET#/} applet with the newest image ($IMAGE_PATTERN) and database
-archive ($DATA_PATTERN) in the project. Arguments after -- go to 'dx run'.
+archive ($DATA_PATTERN) in the selected database folder. Images are searched
+in the project root. Arguments after -- go to 'dx run'.
 
   -p PROJECT        DNAnexus project (default: $DEV_PROJECT)
   -i IMAGE_FILE_ID  Use this image instead of the newest one
   -d DATA_FILE_ID   Use this database archive instead of the newest one
+  --path DATA_FOLDER Folder containing database archives (default: /)
   -h                Show this help
 USAGE
 }
 
-while getopts "p:i:d:h" opt; do
-    case "$opt" in
-        p) DEV_PROJECT="$OPTARG" ;;
-        i) IMAGE_ID="$OPTARG" ;;
-        d) DATA_ID="$OPTARG" ;;
-        h) usage; exit 0 ;;
-        *) usage >&2; exit 2 ;;
+while (($#)); do
+    case "$1" in
+        -p|-i|-d|--path)
+            if (($# < 2)); then
+                usage >&2
+                exit 2
+            fi
+            case "$1" in
+                -p) DEV_PROJECT="$2" ;;
+                -i) IMAGE_ID="$2" ;;
+                -d) DATA_ID="$2" ;;
+                --path) DATA_FOLDER="$2" ;;
+            esac
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            break
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
     esac
 done
-shift $((OPTIND - 1))
 
 if [[ -z "$DEV_PROJECT" ]]; then
     echo "Set DEV_PROJECT in $0 or pass -p project-..." >&2
@@ -44,15 +67,23 @@ fi
 dx whoami >/dev/null || { echo "Log in with 'dx login' first" >&2; exit 1; }
 dx select "$DEV_PROJECT" >/dev/null
 
-# Gets the ID of the newest closed file matching a name glob in given project.
+# Normalize to a project path accepted by dx find, including the project root.
+DATA_FOLDER="/${DATA_FOLDER#/}"
+DATA_FOLDER="${DATA_FOLDER%/}"
+[[ -n "$DATA_FOLDER" ]] || DATA_FOLDER="/"
+DATA_PATH="$DEV_PROJECT:${DATA_FOLDER%/}/"
+
+# Gets the ID of the newest closed file matching a name glob in a project path.
 latest_file() {
-    dx find data --class file --state closed --path "$DEV_PROJECT:/" \
-        --name "$1" --name-mode glob --verbose --json \
+    local pattern="$1"
+    local path="$2"
+    dx find data --class file --state closed --path "$path" \
+        --name "$pattern" --name-mode glob --verbose --json \
         | jq -r 'max_by(.describe.created) | .id // empty'
 }
 
-IMAGE_ID="${IMAGE_ID:-$(latest_file "$IMAGE_PATTERN")}"
-DATA_ID="${DATA_ID:-$(latest_file "$DATA_PATTERN")}"
+IMAGE_ID="${IMAGE_ID:-$(latest_file "$IMAGE_PATTERN" "$DEV_PROJECT:/")}"
+DATA_ID="${DATA_ID:-$(latest_file "$DATA_PATTERN" "$DATA_PATH")}"
 [[ -n "$IMAGE_ID" ]] || { echo "No $IMAGE_PATTERN found in $DEV_PROJECT" >&2; exit 1; }
 [[ -n "$DATA_ID" ]] || { echo "No $DATA_PATTERN found in $DEV_PROJECT" >&2; exit 1; }
 
